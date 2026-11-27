@@ -8,6 +8,16 @@ const { protect, adminOnly } = require('../middleware/auth');
 const router = express.Router();
 router.use(protect);
 
+// Helper to check if database supports replica set transactions
+const supportsTransactions = () => {
+  try {
+    const type = mongoose.connection.client?.topology?.description?.type;
+    return type === 'ReplicaSetWithPrimary' || type === 'ReplicaSetNoPrimary' || type === 'Sharded';
+  } catch {
+    return false;
+  }
+};
+
 // GET /api/payments — admin: all, user: own
 router.get('/', async (req, res, next) => {
   try {
@@ -37,60 +47,147 @@ router.get('/', async (req, res, next) => {
 
 // POST /api/payments — admin only
 router.post('/', adminOnly, async (req, res, next) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
+  let session = null;
+  const useTransaction = supportsTransactions();
+
+  if (useTransaction) {
+    try {
+      session = await mongoose.startSession();
+      session.startTransaction();
+    } catch {
+      session = null;
+    }
+  }
+
   try {
     const { shareId, amount, paymentDate, note } = req.body;
-    if (!shareId || !amount) { await session.abortTransaction(); return res.status(400).json({ success: false, message: 'shareId and amount required' }); }
-    const share = await ExpenseShare.findById(shareId).session(session);
-    if (!share) { await session.abortTransaction(); return res.status(404).json({ success: false, message: 'Share not found' }); }
-    if (share.status === 'cleared') { await session.abortTransaction(); return res.status(400).json({ success: false, message: 'This share is already cleared' }); }
+    if (!shareId || !amount) {
+      if (session) await session.abortTransaction();
+      return res.status(400).json({ success: false, message: 'shareId and amount required' });
+    }
+
+    const shareQuery = ExpenseShare.findById(shareId);
+    if (session) shareQuery.session(session);
+    const share = await shareQuery;
+
+    if (!share) {
+      if (session) await session.abortTransaction();
+      return res.status(404).json({ success: false, message: 'Share not found' });
+    }
+    if (share.status === 'cleared') {
+      if (session) await session.abortTransaction();
+      return res.status(400).json({ success: false, message: 'This share is already cleared' });
+    }
 
     const payAmt = Number(amount);
     const remaining = share.shareAmount - share.paidAmount;
-    if (payAmt > remaining + 0.001) { await session.abortTransaction(); return res.status(400).json({ success: false, message: `Amount exceeds outstanding balance of Rs. ${remaining.toFixed(2)}` }); }
+    if (payAmt > remaining + 0.001) {
+      if (session) await session.abortTransaction();
+      return res.status(400).json({ success: false, message: `Amount exceeds outstanding balance of Rs. ${remaining.toFixed(2)}` });
+    }
 
     share.paidAmount = Math.round((share.paidAmount + payAmt) * 100) / 100;
     share.status = share.paidAmount >= share.shareAmount ? 'cleared' : 'partial';
-    await share.save({ session });
 
-    const payment = await Payment.create([{
-      expense: share.expense, share: shareId, user: share.user, amount: payAmt,
-      recordedBy: req.user._id, paymentDate: paymentDate ? new Date(paymentDate) : new Date(), note: note || ''
-    }], { session });
+    if (session) {
+      await share.save({ session });
+    } else {
+      await share.save();
+    }
 
-    await AuditLog.create([{ action: 'RECORD_PAYMENT', entity: 'Payment', entityId: payment[0]._id, performedBy: req.user._id, details: { shareId, amount: payAmt } }], { session });
-    await session.commitTransaction();
-    res.status(201).json({ success: true, data: payment[0] });
-  } catch (err) { await session.abortTransaction(); next(err); }
-  finally { session.endSession(); }
+    const paymentData = {
+      expense: share.expense,
+      share: shareId,
+      user: share.user,
+      amount: payAmt,
+      recordedBy: req.user._id,
+      paymentDate: paymentDate ? new Date(paymentDate) : new Date(),
+      note: note || ''
+    };
+
+    const payment = session
+      ? (await Payment.create([paymentData], { session }))[0]
+      : await Payment.create(paymentData);
+
+    if (session) {
+      await AuditLog.create([{ action: 'RECORD_PAYMENT', entity: 'Payment', entityId: payment._id, performedBy: req.user._id, details: { shareId, amount: payAmt } }], { session });
+      await session.commitTransaction();
+    } else {
+      await AuditLog.create({ action: 'RECORD_PAYMENT', entity: 'Payment', entityId: payment._id, performedBy: req.user._id, details: { shareId, amount: payAmt } });
+    }
+
+    res.status(201).json({ success: true, data: payment });
+  } catch (err) {
+    if (session) await session.abortTransaction();
+    next(err);
+  } finally {
+    if (session) session.endSession();
+  }
 });
 
 // POST /api/payments/:id/void — reopen/void a payment (admin only)
 router.post('/:id/void', adminOnly, async (req, res, next) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
+  let session = null;
+  const useTransaction = supportsTransactions();
+
+  if (useTransaction) {
+    try {
+      session = await mongoose.startSession();
+      session.startTransaction();
+    } catch {
+      session = null;
+    }
+  }
+
   try {
-    const payment = await Payment.findById(req.params.id).session(session);
-    if (!payment || payment.isVoided) { await session.abortTransaction(); return res.status(404).json({ success: false, message: 'Payment not found or already voided' }); }
+    const paymentQuery = Payment.findById(req.params.id);
+    if (session) paymentQuery.session(session);
+    const payment = await paymentQuery;
+
+    if (!payment || payment.isVoided) {
+      if (session) await session.abortTransaction();
+      return res.status(404).json({ success: false, message: 'Payment not found or already voided' });
+    }
+
     payment.isVoided = true;
     payment.voidedBy = req.user._id;
     payment.voidReason = req.body.reason || 'Voided by admin';
-    await payment.save({ session });
+
+    if (session) {
+      await payment.save({ session });
+    } else {
+      await payment.save();
+    }
 
     // Recalculate share
-    const share = await ExpenseShare.findById(payment.share).session(session);
+    const shareQuery = ExpenseShare.findById(payment.share);
+    if (session) shareQuery.session(session);
+    const share = await shareQuery;
+
     if (share) {
       share.paidAmount = Math.max(0, Math.round((share.paidAmount - payment.amount) * 100) / 100);
       share.status = share.paidAmount >= share.shareAmount ? 'cleared' : share.paidAmount > 0 ? 'partial' : 'pending';
-      await share.save({ session });
+      if (session) {
+        await share.save({ session });
+      } else {
+        await share.save();
+      }
     }
 
-    await AuditLog.create([{ action: 'VOID_PAYMENT', entity: 'Payment', entityId: payment._id, performedBy: req.user._id, details: { reason: payment.voidReason } }], { session });
-    await session.commitTransaction();
+    if (session) {
+      await AuditLog.create([{ action: 'VOID_PAYMENT', entity: 'Payment', entityId: payment._id, performedBy: req.user._id, details: { reason: payment.voidReason } }], { session });
+      await session.commitTransaction();
+    } else {
+      await AuditLog.create({ action: 'VOID_PAYMENT', entity: 'Payment', entityId: payment._id, performedBy: req.user._id, details: { reason: payment.voidReason } });
+    }
+
     res.json({ success: true, message: 'Payment voided and balance recalculated' });
-  } catch (err) { await session.abortTransaction(); next(err); }
-  finally { session.endSession(); }
+  } catch (err) {
+    if (session) await session.abortTransaction();
+    next(err);
+  } finally {
+    if (session) session.endSession();
+  }
 });
 
 module.exports = router;

@@ -16,6 +16,16 @@ function calculateShares(totalAmountPaisa, participantCount) {
   return { baseShare, remainder };
 }
 
+// Helper to check if database supports replica set transactions
+const supportsTransactions = () => {
+  try {
+    const type = mongoose.connection.client?.topology?.description?.type;
+    return type === 'ReplicaSetWithPrimary' || type === 'ReplicaSetNoPrimary' || type === 'Sharded';
+  } catch {
+    return false;
+  }
+};
+
 // GET /api/team-expenses — admin: all, user: their shares
 router.get('/', async (req, res, next) => {
   try {
@@ -120,12 +130,22 @@ router.get('/:id', async (req, res, next) => {
 
 // POST /api/team-expenses — admin only
 router.post('/', adminOnly, async (req, res, next) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
+  let session = null;
+  const useTransaction = supportsTransactions();
+
+  if (useTransaction) {
+    try {
+      session = await mongoose.startSession();
+      session.startTransaction();
+    } catch {
+      session = null;
+    }
+  }
+
   try {
     const { title, category, restaurantName, location, description, totalAmount, date, paidBy, participants, adminNote } = req.body;
     if (!title || !category || !totalAmount || !participants || participants.length === 0) {
-      await session.abortTransaction();
+      if (session) await session.abortTransaction();
       return res.status(400).json({ success: false, message: 'Title, category, totalAmount and participants required' });
     }
     // De-duplicate participants
@@ -135,44 +155,81 @@ router.post('/', adminOnly, async (req, res, next) => {
     const totalPaisa = Math.round(Number(totalAmount) * 100);
     const { baseShare, remainder } = calculateShares(totalPaisa, participantCount);
 
-    const expense = await TeamExpense.create([{
+    const expenseData = {
       title, category, restaurantName: restaurantName || '', location: location || '', description: description || '',
       totalAmount: Number(totalAmount), date: date ? new Date(date) : new Date(),
       paidBy: paidBy || req.user._id, participants: uniqueParticipants, adminNote: adminNote || '', createdBy: req.user._id
-    }], { session });
+    };
+
+    const expense = session
+      ? (await TeamExpense.create([expenseData], { session }))[0]
+      : await TeamExpense.create(expenseData);
 
     // Create shares — distribute remainder to first N participants
-    const sharePromises = uniqueParticipants.map((userId, index) => {
+    const shareDocs = uniqueParticipants.map((userId, index) => {
       const sharePaisa = baseShare + (index < remainder ? 1 : 0);
-      return ExpenseShare.create([{ expense: expense[0]._id, user: userId, shareAmount: sharePaisa / 100, paidAmount: 0, status: 'pending' }], { session });
+      return {
+        expense: expense._id,
+        user: userId,
+        shareAmount: sharePaisa / 100,
+        paidAmount: 0,
+        status: 'pending'
+      };
     });
-    await Promise.all(sharePromises);
 
-    await AuditLog.create([{ action: 'CREATE_EXPENSE', entity: 'TeamExpense', entityId: expense[0]._id, performedBy: req.user._id, details: { title, totalAmount, participantCount } }], { session });
-    await session.commitTransaction();
+    if (session) {
+      await ExpenseShare.insertMany(shareDocs, { session });
+      await AuditLog.create([{ action: 'CREATE_EXPENSE', entity: 'TeamExpense', entityId: expense._id, performedBy: req.user._id, details: { title, totalAmount, participantCount } }], { session });
+      await session.commitTransaction();
+    } else {
+      await ExpenseShare.insertMany(shareDocs);
+      await AuditLog.create({ action: 'CREATE_EXPENSE', entity: 'TeamExpense', entityId: expense._id, performedBy: req.user._id, details: { title, totalAmount, participantCount } });
+    }
 
-    const populated = await TeamExpense.findById(expense[0]._id).populate('paidBy', 'name email').populate('participants', 'name email');
+    const populated = await TeamExpense.findById(expense._id).populate('paidBy', 'name email').populate('participants', 'name email');
     res.status(201).json({ success: true, data: populated });
-  } catch (err) { await session.abortTransaction(); next(err); }
-  finally { session.endSession(); }
+  } catch (err) {
+    if (session) await session.abortTransaction();
+    next(err);
+  } finally {
+    if (session) session.endSession();
+  }
 });
 
 // PUT /api/team-expenses/:id — admin only
 router.put('/:id', adminOnly, async (req, res, next) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
+  let session = null;
+  const useTransaction = supportsTransactions();
+
+  if (useTransaction) {
+    try {
+      session = await mongoose.startSession();
+      session.startTransaction();
+    } catch {
+      session = null;
+    }
+  }
+
   try {
-    const expense = await TeamExpense.findOne({ _id: req.params.id, isDeleted: false }).session(session);
-    if (!expense) { await session.abortTransaction(); return res.status(404).json({ success: false, message: 'Expense not found' }); }
+    const expenseQuery = TeamExpense.findOne({ _id: req.params.id, isDeleted: false });
+    if (session) expenseQuery.session(session);
+    const expense = await expenseQuery;
+    
+    if (!expense) {
+      if (session) await session.abortTransaction();
+      return res.status(404).json({ success: false, message: 'Expense not found' });
+    }
 
     const { title, category, restaurantName, location, description, totalAmount, date, paidBy, participants, adminNote } = req.body;
 
     // Check if financial amounts are changing on a cleared expense
     const amountChanging = totalAmount && Number(totalAmount) !== expense.totalAmount;
     if (amountChanging) {
-      const clearedShares = await ExpenseShare.find({ expense: req.params.id, status: 'cleared' }).session(session);
+      const clearedQuery = ExpenseShare.find({ expense: req.params.id, status: 'cleared' });
+      if (session) clearedQuery.session(session);
+      const clearedShares = await clearedQuery;
       if (clearedShares.length > 0 && req.body.forceEdit !== true) {
-        await session.abortTransaction();
+        if (session) await session.abortTransaction();
         return res.status(409).json({ success: false, message: 'This expense has cleared payments. Set forceEdit:true to confirm.' });
       }
     }
@@ -191,7 +248,12 @@ router.put('/:id', adminOnly, async (req, res, next) => {
     }
     const finalTotal = totalAmount ? Number(totalAmount) : expense.totalAmount;
     expense.totalAmount = finalTotal;
-    await expense.save({ session });
+    
+    if (session) {
+      await expense.save({ session });
+    } else {
+      await expense.save();
+    }
 
     // Recalculate shares if amount or participants changed
     if (amountChanging || participants) {
@@ -201,29 +263,50 @@ router.put('/:id', adminOnly, async (req, res, next) => {
       const { baseShare, remainder } = calculateShares(totalPaisa, participantCount);
 
       // Remove old shares, preserve paid amounts
-      const oldShares = await ExpenseShare.find({ expense: req.params.id }).session(session);
+      const oldSharesQuery = ExpenseShare.find({ expense: req.params.id });
+      if (session) oldSharesQuery.session(session);
+      const oldShares = await oldSharesQuery;
+
       const paidMap = {};
       oldShares.forEach(s => { paidMap[s.user.toString()] = s.paidAmount; });
-      await ExpenseShare.deleteMany({ expense: req.params.id }).session(session);
 
-      const sharePromises = uniqueParticipants.map((userId, index) => {
+      if (session) {
+        await ExpenseShare.deleteMany({ expense: req.params.id }).session(session);
+      } else {
+        await ExpenseShare.deleteMany({ expense: req.params.id });
+      }
+
+      const shareDocs = uniqueParticipants.map((userId, index) => {
         const sharePaisa = baseShare + (index < remainder ? 1 : 0);
         const shareAmt = sharePaisa / 100;
         const paid = paidMap[userId] || 0;
         const status = paid >= shareAmt ? 'cleared' : paid > 0 ? 'partial' : 'pending';
-        return ExpenseShare.create([{ expense: expense._id, user: userId, shareAmount: shareAmt, paidAmount: paid, status }], { session });
+        return { expense: expense._id, user: userId, shareAmount: shareAmt, paidAmount: paid, status };
       });
-      await Promise.all(sharePromises);
+
+      if (session) {
+        await ExpenseShare.insertMany(shareDocs, { session });
+      } else {
+        await ExpenseShare.insertMany(shareDocs);
+      }
     }
 
-    await AuditLog.create([{ action: 'EDIT_EXPENSE', entity: 'TeamExpense', entityId: expense._id, performedBy: req.user._id, details: req.body }], { session });
-    await session.commitTransaction();
+    if (session) {
+      await AuditLog.create([{ action: 'EDIT_EXPENSE', entity: 'TeamExpense', entityId: expense._id, performedBy: req.user._id, details: req.body }], { session });
+      await session.commitTransaction();
+    } else {
+      await AuditLog.create({ action: 'EDIT_EXPENSE', entity: 'TeamExpense', entityId: expense._id, performedBy: req.user._id, details: req.body });
+    }
 
     const populated = await TeamExpense.findById(expense._id).populate('paidBy', 'name email').populate('participants', 'name email');
     const shares = await ExpenseShare.find({ expense: expense._id }).populate('user', 'name email');
     res.json({ success: true, data: { ...populated.toObject(), shares } });
-  } catch (err) { await session.abortTransaction(); next(err); }
-  finally { session.endSession(); }
+  } catch (err) {
+    if (session) await session.abortTransaction();
+    next(err);
+  } finally {
+    if (session) session.endSession();
+  }
 });
 
 // DELETE /api/team-expenses/:id — soft delete, admin only

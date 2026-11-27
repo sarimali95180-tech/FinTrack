@@ -22,12 +22,10 @@ const Layout = ({ children }) => {
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
-  const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
-
   return (
     <div className="app-layout">
       <Sidebar isOpen={sidebarOpen} onClose={() => setSidebarOpen(false)} />
-      <main className={`main-content ${!sidebarOpen ? 'full' : ''}`} style={{ marginLeft: !isMobile && sidebarOpen ? 'var(--sidebar-width)' : 0 }}>
+      <main className={`main-content ${!sidebarOpen ? 'full' : ''}`}>
         <Navbar toggleSidebar={() => setSidebarOpen(o => !o)} />
         <div className="page-content">{children}</div>
       </main>
